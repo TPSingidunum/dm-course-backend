@@ -9,7 +9,9 @@ import numpy as np
 import pandas as pd
 
 from dm_course_backend.models.data import load_events, load_products
-from dm_course_backend.models.recommendation import POPULARITY_WEIGHTS, build_tfidf_matrix, popularity_from_events, prepare_product_text, recommend_similar
+from sklearn.metrics.pairwise import cosine_similarity
+
+from dm_course_backend.models.recommendation import POPULARITY_WEIGHTS, build_tfidf_matrix, popularity_from_events, prepare_product_text, prepare_product_text_v2, recommend_similar
 from dm_course_backend.services.platform_service import COLUMNS, live_events, rec_list
 
 K = 5
@@ -17,7 +19,12 @@ SPLIT_QUANTILE = 0.8  # first 80% of the time = train, last 20% = test
 CANDIDATES = 50  # every recommender returns a ranked list this long, we cut it to K after filtering
 # Hand-picked merge weights for the hybrid (not learned)
 HYBRID_WEIGHTS = {"popularity": 0.2, "content": 0.3, "co_view": 0.3, "same_category": 0.2}
-METHODS = ["popularity", "same_category", "content", "co_view", "hybrid"]
+# IMPROVEMENT (final project): the weighted SCORE blend replacing the hand-picked reciprocal-rank merge above.
+# The 3 weights were found with a grid search on a VALIDATION window (the last 20% of the training period),
+# never on the test period (see tests/tune_hybrid.py). Class hybrid weights were not learned at all.
+HYBRID_V2_WEIGHTS = {"content": 0.25, "popularity": 0.5, "co_view": 1.0}
+# "content" and "hybrid" are the class versions, "content_v2" and "hybrid_v2" are the improved ones
+METHODS = ["popularity", "same_category", "content", "content_v2", "co_view", "hybrid", "hybrid_v2"]
 
 
 def all_events() -> pd.DataFrame:
@@ -53,6 +60,23 @@ class Recommenders:
         self.co_counts = pairs.groupby(["product_id_x", "product_id_y"]).size()
         self.cache: dict = {}
 
+        # --- final project: improved content text + score matrices for hybrid_v2 ---
+        self.products_v2 = self.products.copy()
+        self.products_v2["product_text"] = self.products_v2["product_id"].map(prepare_product_text_v2(self.products_v2))
+        self.matrix_v2, _ = build_tfidf_matrix(self.products_v2)
+        self.ids = self.products["product_id"].astype(int).to_numpy()
+        self.pos = {int(p): i for i, p in enumerate(self.ids)}
+        self.sim_v2 = cosine_similarity(self.matrix_v2)                       # content similarity, cleaned text
+        log_pop = np.log1p(pop.reindex(self.ids).fillna(0.0).to_numpy())     # popularity, damped with log
+        self.pop_norm = log_pop / log_pop.max() if log_pop.max() > 0 else log_pop
+        co = np.zeros((len(self.ids), len(self.ids)))                         # co-view counts as a matrix
+        for (a, b), n in self.co_counts.items():
+            if a in self.pos and b in self.pos:
+                co[self.pos[a], self.pos[b]] = n
+        row_max = co.max(axis=1, keepdims=True)
+        row_max[row_max == 0] = 1
+        self.co_norm = co / row_max                                           # 0..1 per seed product
+
     def popularity(self, seed: int) -> list[int]:
         return [p for p in self.pop["product_id"].head(CANDIDATES + 1) if p != seed][:CANDIDATES]
 
@@ -70,6 +94,20 @@ class Recommenders:
             return []
         s = self.co_counts.loc[seed].reset_index(name="n").sort_values(["n", "product_id_y"], ascending=[False, True])
         return s["product_id_y"].head(CANDIDATES).tolist()
+
+    def content_v2(self, seed: int) -> list[int]:
+        return recommend_similar(self.products, seed, self.matrix_v2, self.train, limit=CANDIDATES)["product_id"].tolist()
+
+    # final project: score = w1 * content similarity + w2 * popularity + w3 * co-view (all scaled 0..1)
+    def hybrid_v2(self, seed: int) -> list[int]:
+        i = self.pos.get(seed)
+        if i is None:
+            return self.popularity(seed)
+        w = HYBRID_V2_WEIGHTS
+        score = w["content"] * self.sim_v2[i] + w["popularity"] * self.pop_norm + w["co_view"] * self.co_norm[i]
+        score[i] = -1.0  # never recommend the seed itself
+        order = np.lexsort((self.ids, -score))[:CANDIDATES]
+        return [int(self.ids[j]) for j in order]
 
     # weighted reciprocal-rank merge of the 4 lists
     def hybrid(self, seed: int) -> list[int]:
@@ -178,7 +216,7 @@ def hybrid_evaluation() -> dict:
             rows.append(ranking_metrics(top, targets))
         comparison.append(summarize(method, rows, recommended, len(recs.products)))
     return {"split_time": str(s["split_time"]), "k": K, "n_test_users": len(users),
-            "weights": HYBRID_WEIGHTS, "comparison": comparison}
+            "weights": HYBRID_WEIGHTS, "weights_v2": HYBRID_V2_WEIGHTS, "comparison": comparison}
 
 
 def ctr_groups(df: pd.DataFrame, column: str, label=str) -> list[dict]:
@@ -215,7 +253,7 @@ def session_comparison() -> dict:
     recs: Recommenders = s["recs"]
     cases, _ = session_cases(s["test"])
     rows = []
-    for name, method in [("popular", "popularity"), ("personalized (hybrid)", "hybrid")]:
+    for name, method in [("popular", "popularity"), ("personalized (hybrid)", "hybrid"), ("personalized (hybrid v2)", "hybrid_v2")]:
         clicks = sum(len(set(recs.top_k(method, seed)) & targets) for seed, targets in cases)
         impressions = len(cases) * K
         rows.append({"algorithm": name, "impressions": impressions, "clicks": clicks,
@@ -235,9 +273,9 @@ def user_recommendations(user_id: int, limit: int = 10) -> dict:
         top = recs.pop.head(limit)
         return rec_list(top[COLUMNS].assign(score=top["score"].astype(float)), "popularity", True, "no_history")
     seen = set(mine["product_id"])
-    ids = recs.top_k("hybrid", int(mine["product_id"].iloc[-1]), seen, k=limit)
+    ids = recs.top_k("hybrid_v2", int(mine["product_id"].iloc[-1]), seen, k=limit)
     if len(ids) < limit:  # fill up with popular products
         ids += [p for p in recs.pop["product_id"] if p not in seen and p not in ids][:limit - len(ids)]
     df = recs.products.set_index("product_id").loc[ids].reset_index()
     df["score"] = [round(1 - i / len(ids), 4) for i in range(len(ids))]  # rank score, 1 = best
-    return rec_list(df[COLUMNS], "hybrid")
+    return rec_list(df[COLUMNS], "hybrid_v2")
