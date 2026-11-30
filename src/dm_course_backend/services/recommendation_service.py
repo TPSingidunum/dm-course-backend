@@ -12,16 +12,24 @@ from dm_course_backend.models.recommendation import (
     build_tfidf_matrix,
     mix_recommendations,
     prepare_product_text,
+    prepare_product_text_v2,
     recommend_popular_products,
     recommend_same_category,
     recommend_similar,
 )
 
+# True = final project version (cleaned text), False = class version. Used to compare both with numbers.
+USE_IMPROVED_TEXT = True
+
+
+def _text(products):
+    return prepare_product_text_v2(products) if USE_IMPROVED_TEXT else prepare_product_text(products)
+
 
 def content_recommendations(product_id: int, limit: int = 5) -> list[dict]:
     products = load_products().copy()
     events = load_events()
-    products["product_text"] = products["product_id"].map(prepare_product_text(products))
+    products["product_text"] = products["product_id"].map(_text(products))
     matrix, _ = build_tfidf_matrix(products)
     return recommend_similar(products, product_id, matrix, events, limit=limit).to_dict("records")
 
@@ -31,7 +39,7 @@ def mixed_recommendations(product_id: int, limit: int = 5, user_id: int | None =
     events = load_events()
     if not (products["product_id"] == product_id).any():
         return recommend_popular_products(products, events, limit=limit).to_dict("records")
-    products["product_text"] = products["product_id"].map(prepare_product_text(products))
+    products["product_text"] = products["product_id"].map(_text(products))
     matrix, _ = build_tfidf_matrix(products)
     content = recommend_similar(products, product_id, matrix, events, limit=limit)
     popular = recommend_popular_products(products, events, limit=limit, exclude=[product_id])

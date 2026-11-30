@@ -1,6 +1,7 @@
 # Product popularity
 
 import math
+import re
 import pandas as pd
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -68,6 +69,30 @@ def prepare_product_text(products: pd.DataFrame) -> pd.Series:
         parts = parts + " " + products["category_name"].fillna("").astype(str)
 
     return pd.Series(parts.str.strip().to_numpy(), index=products["product_id"].astype(int), name="product_text").str.lower()
+
+# IMPROVEMENT (final project): cleaner text for the content-based recommender.
+# In this catalog every product description ends with "<Tier> line, <color>" (e.g. "Compact line, black")
+# and every name ends with a random number. Those words are shared by products from DIFFERENT categories
+# ("black" jacket ~ "black" phone), so TF-IDF matched noise: only ~51% of the top-5 content
+# recommendations were even in the same category. We remove the noise and repeat the category name,
+# so that "what the product is" outweighs "what color it is".
+NOISE_WORDS = ["black", "red", "blue", "green", "white", "silver", "grey", "gray", "beige",
+               "compact", "essential", "premium", "pro", "deluxe", "classic", "everyday", "line"]
+_NOISE = re.compile(r"\b(" + "|".join(NOISE_WORDS) + r")\b")
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"\d+", " ", str(text).lower())
+    return re.sub(r"\s+", " ", _NOISE.sub(" ", text)).strip()
+
+def prepare_product_text_v2(products: pd.DataFrame, category_weight: int = 3) -> pd.Series:
+    names = products["name"].fillna("").astype(str).map(clean_text)
+    descriptions = products["description"].fillna("").astype(str).map(clean_text)
+    if "category_name" in products.columns:
+        categories = products["category_name"].fillna("").astype(str).str.lower()
+    else:
+        categories = pd.Series("", index=products.index)
+    texts = [f"{n} {d} {' '.join([c] * category_weight)}".strip() for n, d, c in zip(names, descriptions, categories)]
+    return pd.Series(texts, index=products["product_id"].astype(int), name="product_text")
 
 def build_tfidf_matrix(products: pd.DataFrame, text_column: str = "product_text",
                        stop_words: str = "english", ngram_range: tuple[int, int] = (1, 2),
