@@ -16,7 +16,9 @@ def select_target_customer(scored: pd.DataFrame, campaign) -> tuple[pd.DataFrame
     missing = scored["probability"].isna()
     too_low = scored["probability"] < campaign["min_probability"]
     # the money invested is larger than the profit margin we get
-    not_worth = ~too_low & ( scored["score"] <= 2)
+    # FIX (final project): "score" is already expected_value - contact_cost, so the break-even point is 0.
+    # The class code used "<= 2", a hard-coded 2 dollars that silently dropped profitable customers.
+    not_worth = ~too_low & (scored["score"] <= 0)
     excluded = {
         "missing_count": int(missing.sum()),
         "too_low_count": int(too_low.sum()),
