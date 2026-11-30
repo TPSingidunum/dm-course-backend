@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 import joblib
 
-from dm_course_backend.models.conversion import _metrics
+from dm_course_backend.models.conversion import _metrics, _ranking_metrics, _baseline_metrics
 from dm_course_backend.models.data import load_events, load_orders
 from dm_course_backend.models.conversion import *
 
@@ -13,6 +13,8 @@ def train(model_type: str = "logistic_regression", window_days: int = 7):
     dataset = build_training_dataset(events, orders, window_days)
     train, test = split_dataset(dataset)
     model = train_conversion_model(train, model_type)
+    probabilities = model.predict_proba(test[FEATURES])[:, 1]
+    threshold = choose_threshold(train, model_type)  # tuned on train only (out-of-fold)
 
     meta = {
         "model_type": model_type,
@@ -20,7 +22,13 @@ def train(model_type: str = "logistic_regression", window_days: int = 7):
         "n_train": len(train),
         "n_test": len(test),
         "base_rate": round(float(dataset[LABEL].mean()), 4) ,# Is the relationship between our buyers and non buyers
-        "metrics": _metrics(test[LABEL], model.predict(test[FEATURES])),
+        "threshold": threshold,
+        # final project version: the tuned threshold is used to say who is a likely buyer
+        "metrics": _metrics(test[LABEL], (probabilities >= threshold).astype(int)),
+        # class version (default 0.5 threshold), kept so the improvement can be shown with numbers
+        "metrics_default_threshold": _metrics(test[LABEL], model.predict(test[FEATURES])),
+        "ranking": _ranking_metrics(test[LABEL], probabilities),
+        "baseline_majority": _baseline_metrics(test[LABEL]),
     }
 
     MODEL_DIR.mkdir(exist_ok=True)
@@ -60,9 +68,13 @@ def get_customer_probability(user_id: int) -> dict | None:
     user_features = customer_features(my_events, my_orders, cutoff)
     probability = predict_conversion_probability(saved["model"], user_features)
 
+    threshold = saved["meta"].get("threshold", 0.5)
+
     return {
         "user_id": user_id,
         "probability": probability,
+        "likely_buyer": probability >= threshold,
+        "threshold": threshold,
         "fallback": False,
         "reason": None
     }

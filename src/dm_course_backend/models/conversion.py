@@ -17,13 +17,14 @@
 
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, average_precision_score, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from dm_course_backend.models.segments import build_features
 
+import numpy as np
 import pandas as pd
 
 FEATURES = ["recency_days", "frequency", "monetary", "aov", "conversion", "sessions", "cart_adds", "product_views"]
@@ -69,7 +70,7 @@ def split_dataset(dataset: pd.DataFrame, test_size: float = 0.3):
     # After split guarantee that some buyers are in both the test and train split 6%
     return train_test_split(dataset, test_size=test_size, random_state=42, stratify=dataset[LABEL])
 
-def train_conversion_model(train: pd.DataFrame, model_type: str = "logistic_regression"):
+def _build_pipeline(model_type: str = "logistic_regression"):
     if model_type == "logistic_regression":
         classifier = LogisticRegression(max_iter=1000)
     elif model_type == "random_forest":
@@ -79,8 +80,25 @@ def train_conversion_model(train: pd.DataFrame, model_type: str = "logistic_regr
 
     # Inversely scale certain features, for example recency_days
     # If a user has 3 orders in the last 3 weeks, he is less likely to buy something
-    model = make_pipeline(StandardScaler(), classifier)
+    return make_pipeline(StandardScaler(), classifier)
+
+def train_conversion_model(train: pd.DataFrame, model_type: str = "logistic_regression"):
+    model = _build_pipeline(model_type)
+    if model is None:
+        return None
     return model.fit(train[FEATURES], train[LABEL])
+
+# IMPROVEMENT (final project): decision threshold tuning.
+# Only ~6% of users buy, so predict() with the default 0.5 cut-off almost never says "buyer":
+# accuracy looks great (94%) but recall is ~10%. We pick the threshold that maximises F1.
+# It is chosen on OUT-OF-FOLD predictions of the TRAIN set only, so the test set stays untouched.
+def choose_threshold(train: pd.DataFrame, model_type: str = "logistic_regression") -> float:
+    pipeline = _build_pipeline(model_type)
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    proba = cross_val_predict(pipeline, train[FEATURES], train[LABEL], cv=folds, method="predict_proba")[:, 1]
+    candidates = np.linspace(0.02, 0.60, 59)
+    f1_scores = [f1_score(train[LABEL], proba >= t, zero_division=0) for t in candidates]
+    return round(float(candidates[int(np.argmax(f1_scores))]), 2)
 
 # TODO: Pre production step, for introducing a feedback loop between sales, app, and a LLM
 # via an MCP server
@@ -106,3 +124,14 @@ def _metrics(y_true, y_pred) -> dict:
 def predict_conversion_probability(model, features_row: pd.DataFrame):
     probability = model.predict_proba(features_row[FEATURES])
     return round(float(probability[0,1]), 4)
+
+# IMPROVEMENT (final project): metrics that do not depend on the threshold, and a "dumb" baseline.
+def _ranking_metrics(y_true, proba) -> dict:
+    return {
+        "roc_auc": round(float(roc_auc_score(y_true, proba)), 4),   # can the model rank buyers above non buyers?
+        "pr_auc": round(float(average_precision_score(y_true, proba)), 4),  # same, but focused on the rare buyer class
+    }
+
+def _baseline_metrics(y_true) -> dict:
+    # "Nobody will buy" classifier: this is what 94% accuracy is worth on an imbalanced dataset
+    return _metrics(y_true, np.zeros(len(y_true), dtype=int))
